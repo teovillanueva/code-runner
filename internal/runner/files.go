@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"path"
@@ -76,4 +77,69 @@ func SanitizeWorkspacePath(name string) (string, error) {
 		return "", fmt.Errorf("file name %q does not resolve to a file inside the workspace", name)
 	}
 	return rel, nil
+}
+
+// inputDigests records the sha256 of every input file's materialized bytes,
+// keyed by its sanitized workspace-relative path (the same form artifact capture
+// sees, e.g. "main.py" or "data/salida.csv"). Each sandbox fills it when it
+// materializes the job's files, and ReadArtifacts uses it to tell an input the
+// program left untouched (excluded) from one it rewrote (returned as an artifact).
+//
+// Excluding inputs by name alone was wrong: a program that rewrites a file it
+// also received as input (e.g. salida.csv produced by an earlier run and sent
+// back) would never get the new content returned.
+type inputDigests map[string][sha256.Size]byte
+
+// record stores the digest of one materialized input.
+func (d inputDigests) record(rel string, content []byte) {
+	d[rel] = sha256.Sum256(content)
+}
+
+// unchanged reports whether rel is a job input whose current bytes are identical
+// to what was materialized. A path that was not an input is never "unchanged".
+func (d inputDigests) unchanged(rel string, data []byte) bool {
+	want, ok := d[rel]
+	if !ok {
+		return false
+	}
+	return sha256.Sum256(data) == want
+}
+
+// digestInputs computes inputDigests for a set of wire files without building a
+// tar (used by the zygote tier, whose agent materializes the files itself from
+// the same decoded bytes). Files whose path or content fails validation are
+// skipped: the runner rejects them before the program ever runs.
+func digestInputs(files []wire.FileInput) inputDigests {
+	d := make(inputDigests, len(files))
+	for _, f := range files {
+		rel, err := SanitizeWorkspacePath(f.Name)
+		if err != nil {
+			continue
+		}
+		content, err := decodeFileContent(f)
+		if err != nil {
+			continue
+		}
+		d.record(rel, content)
+	}
+	return d
+}
+
+// skipArtifact is the single capture filter shared by both tiers. It drops:
+//   - the compile bridge marker (by basename, regardless of the caller),
+//   - any path in exclude (full relative path OR basename: compile output binary,
+//     marker, and anything else the worker must never return),
+//   - a job input whose bytes are unchanged since materialization.
+//
+// A job input the program rewrote is NOT skipped: it is returned with its new
+// content.
+func skipArtifact(rel string, data []byte, exclude map[string]bool, inputs inputDigests) bool {
+	base := path.Base(rel)
+	if base == path.Base(compileRunMarker) {
+		return true
+	}
+	if exclude != nil && (exclude[rel] || exclude[base]) {
+		return true
+	}
+	return inputs.unchanged(rel, data)
 }

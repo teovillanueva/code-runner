@@ -308,9 +308,11 @@ func TestArtifacts_CompileOutputExcluded(t *testing.T) {
 	require.NotNil(t, exclude, "exclude map captured")
 	assert.True(t, exclude["app"], "compile-output binary basename must be excluded (R4)")
 	assert.True(t, exclude[".compile_ready"], "compile marker must be excluded")
-	assert.True(t, exclude["main.c"], "flat input file must be excluded by relative path")
-	assert.True(t, exclude["data/in.csv"], "subdir input file must be excluded by FULL relative path (FILES-05)")
-	assert.False(t, exclude["in.csv"], "subdir input must NOT be excluded by basename alone")
+	// Inputs are filtered by the sandbox by content (unchanged → skipped,
+	// rewritten → returned), never by name here (edalef #1247).
+	assert.False(t, exclude["main.c"], "inputs must not be excluded by name")
+	assert.False(t, exclude["data/in.csv"], "inputs must not be excluded by name")
+	assert.False(t, exclude["in.csv"], "inputs must not be excluded by name")
 }
 
 // TestArtifacts_NoCollectOutputNoRunResult asserts a job WITHOUT collectOutput

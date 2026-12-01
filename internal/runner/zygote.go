@@ -148,6 +148,9 @@ func (r *ZygoteRunner) Create(ctx context.Context, spec wire.JobSpec) (Sandbox, 
 		realPID:        realpid,
 		cgroupEnforced: cgroupEnforced,
 		stdin:          &relayStdin{rc: rc},
+		// The agent materializes exactly these decoded bytes; record their
+		// digests so ReadArtifacts can return inputs the program rewrote.
+		inputs: digestInputs(spec.Files),
 	}
 	return sb, nil
 }
@@ -246,6 +249,10 @@ type zygoteSandbox struct {
 	cgroupEnforced bool
 
 	stdin *relayStdin
+
+	// inputs holds the sha256 of each job input, so ReadArtifacts excludes only
+	// inputs the program left unchanged (parity with dockerSandbox).
+	inputs inputDigests
 
 	cleanupOnce sync.Once
 }
@@ -379,15 +386,14 @@ func (s *zygoteSandbox) Limits() wire.Limits { return s.spec.Limits }
 // the time the session's BeforeCleanup hook calls this.
 //
 // The exclude keys match the Docker contract: full sanitized relative paths AND
-// basenames not to return (input files + ".compile_ready" + any compile-output
-// binary). The agent also pre-excludes its known input files, but this re-applies
-// the worker's authoritative set for exact parity + defense in depth.
+// basenames never to return (".compile_ready" + any compile-output binary).
+// Job inputs are filtered by content, exactly as in the Docker tier: an input is
+// skipped only when its bytes still match the digest recorded at materialization,
+// so an input the program rewrote is returned. The agent applies the same
+// hash-based rule before streaming; this re-applies it for parity + defense in
+// depth.
 func (s *zygoteSandbox) ReadArtifacts(_ context.Context, exclude map[string]bool) ([]CapturedArtifact, error) {
 	raw := s.rc.takeArtifacts()
-	// Defensive exclusion of the compile marker basename, regardless of caller
-	// (mirrors dockerSandbox.ReadArtifacts). The marker path uses forward slashes,
-	// so path.Base recovers ".compile_ready".
-	markerBase := path.Base(compileRunMarker)
 
 	out := make([]CapturedArtifact, 0, len(raw))
 	for _, a := range raw {
@@ -395,11 +401,7 @@ func (s *zygoteSandbox) ReadArtifacts(_ context.Context, exclude map[string]bool
 		if rel == "" || rel == "." {
 			continue
 		}
-		base := path.Base(rel)
-		if base == markerBase {
-			continue
-		}
-		if exclude != nil && (exclude[rel] || exclude[base]) {
+		if skipArtifact(rel, a.Data, exclude, s.inputs) {
 			continue
 		}
 		mimeType := mime.TypeByExtension(path.Ext(rel))

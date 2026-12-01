@@ -58,8 +58,10 @@ uploads them to S3-compatible storage, and includes presigned URLs in the `RunRe
 ```
 
 The `url` is a **presigned GET URL** — it needs no bearer token, so you can hand it
-straight to a browser. Input files, the compile-output binary, and internal markers
-are excluded from capture automatically.
+straight to a browser. The compile-output binary and internal markers are excluded
+from capture automatically. Input files are excluded only while their content is
+unchanged: an input the program rewrites (e.g. a `salida.csv` from an earlier run) is
+returned with its new content.
 
 ### Browser-reachable URLs (split-horizon)
 

@@ -150,9 +150,10 @@ type DockerSandbox interface {
 	runner.Sandbox
 	CPUReader() runner.CPUUsageFunc
 	Limits() wire.Limits
-	// ReadArtifacts reads new regular files from the sandbox /workspace before
-	// Cleanup() destroys the volume (D-06/D-07). exclude keys are basenames not
-	// to return (input files + ".compile_ready" + the compile-output binary).
+	// ReadArtifacts reads new or modified regular files from the sandbox
+	// /workspace before Cleanup() destroys the volume (D-06/D-07). exclude keys
+	// are paths never to return (".compile_ready" + the compile-output binary);
+	// inputs are skipped by the sandbox only when their content is unchanged.
 	ReadArtifacts(ctx context.Context, exclude map[string]bool) ([]runner.CapturedArtifact, error)
 }
 
@@ -1082,9 +1083,10 @@ func (w *Worker) runJobFromSpec(ctx context.Context, spec wire.JobSpec, releaseS
 			if !ok || w.cfg.Artifacts == nil {
 				return
 			}
-			// Exclude set (D-05/R4): input file basenames + ".compile_ready" + the
-			// compile-output binary basename, so a compiled-language job never
-			// returns its binary as an artifact.
+			// Exclude set (D-05/R4): ".compile_ready" + the compile-output binary
+			// basename, so a compiled-language job never returns its binary as an
+			// artifact. Inputs are filtered by the sandbox by content: unchanged
+			// inputs are skipped, rewritten ones are returned.
 			captured, rdErr := ds.ReadArtifacts(hookCtx, buildArtifactExcludeSet(spec))
 			if rdErr != nil {
 				log.Warn("worker: ReadArtifacts failed", "err", rdErr)
@@ -1198,24 +1200,16 @@ func assembleRunResult(r runner.Result, stdout, stderr string) wire.RunResult {
 }
 
 // buildArtifactExcludeSet computes the set of paths that workspace-diff capture
-// must NOT return as artifacts (D-05/R4): the input file names (by full
-// sanitized relative path so a subdir input like "data/in.csv" is correctly
-// excluded, not just its basename), the ".compile_ready" bridge marker, and
-// (for a compiled language) the compile-output binary basename. ReadArtifacts
-// also defensively excludes the marker, but we include it here so the contract
-// is explicit. ReadArtifacts compares on the same full-relative-path form.
+// must NEVER return as artifacts (D-05/R4): the ".compile_ready" bridge marker
+// and (for a compiled language) the compile-output binary basename.
+//
+// Job inputs are deliberately NOT in this set. Each sandbox records the sha256
+// of every input when it materializes the files, and ReadArtifacts skips an
+// input only when its content is unchanged. Excluding inputs by name meant a
+// program that rewrote one of its inputs (e.g. a salida.csv produced by an
+// earlier run and sent back) never got the new content returned.
 func buildArtifactExcludeSet(spec wire.JobSpec) map[string]bool {
-	exclude := make(map[string]bool, len(spec.Files)+2)
-	for _, f := range spec.Files {
-		// Use the same sanitizer the runner uses to materialize the file, so the
-		// exclude key matches the path the artifact reader sees. Skip names that
-		// fail to sanitize (the runner rejects them before run anyway).
-		rel, err := runner.SanitizeWorkspacePath(f.Name)
-		if err != nil {
-			continue
-		}
-		exclude[rel] = true
-	}
+	exclude := make(map[string]bool, 2)
 	exclude[".compile_ready"] = true
 	if out := compileOutputBasename(spec); out != "" {
 		exclude[out] = true
