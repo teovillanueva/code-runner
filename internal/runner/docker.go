@@ -19,7 +19,6 @@ import (
 	"mime"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -126,6 +125,16 @@ var _ Sandbox = (*dockerSandbox)(nil)
 // sandboxUser is the non-root user run inside every sandbox.
 // UID 65534 is "nobody" on most Linux distros (traditional "nobody" UID).
 const sandboxUser = "65534:65534"
+
+// sandboxUID / sandboxGID are sandboxUser's numeric ids. Materialized input files
+// and their parent directories are owned by them, so the program can rewrite or
+// delete its own inputs (e.g. overwrite a salida.csv it received from an earlier
+// run) and create files inside input subdirectories. Root-owned 0644 inputs in
+// the sticky 1777 /workspace were read-only to the sandbox user.
+const (
+	sandboxUID = 65534
+	sandboxGID = 65534
+)
 
 // sandboxWorkDir is the working directory inside the container where files
 // are copied before the entrypoint runs.
@@ -368,8 +377,10 @@ func (r *DockerSocketRunner) Create(ctx context.Context, spec wire.JobSpec) (San
 	// anonymous Docker volume (TypeVolume). Unlike tmpfs, volume contents
 	// survive the container create→start transition and are visible to the
 	// running process.
+	inputs := inputDigests{}
 	if len(spec.Files) > 0 {
-		if err := r.copyFilesToContainer(ctx, containerID, spec.Files); err != nil {
+		var err error
+		if inputs, err = r.copyFilesToContainer(ctx, containerID, spec.Files); err != nil {
 			// Clean up: remove container AND its anonymous volume.
 			_ = r.cli.ContainerRemove(ctx, containerID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 			return nil, fmt.Errorf("docker: copy files: %w", err)
@@ -443,18 +454,23 @@ func (r *DockerSocketRunner) Create(ctx context.Context, spec wire.JobSpec) (San
 		spec:        spec,
 		startTime:   time.Now(),
 		cpuReader:   newContainerCPUReader(r.cli, containerID),
+		inputs:      inputs,
 	}
 	return sb, nil
 }
 
 // copyFilesToContainer writes spec.Files into the container's workspace via a
-// tar archive uploaded with CopyToContainer.
-func (r *DockerSocketRunner) copyFilesToContainer(ctx context.Context, containerID string, files []wire.FileInput) error {
-	buf, err := buildFilesTar(files)
+// tar archive uploaded with CopyToContainer. It returns the sha256 of every
+// materialized input so ReadArtifacts can return inputs the program rewrote.
+func (r *DockerSocketRunner) copyFilesToContainer(ctx context.Context, containerID string, files []wire.FileInput) (inputDigests, error) {
+	buf, digests, err := buildFilesTar(files)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return r.cli.CopyToContainer(ctx, containerID, sandboxWorkDir, buf, container.CopyToContainerOptions{})
+	if err := r.cli.CopyToContainer(ctx, containerID, sandboxWorkDir, buf, container.CopyToContainerOptions{}); err != nil {
+		return nil, err
+	}
+	return digests, nil
 }
 
 // buildFilesTar builds the tar archive uploaded to the container's workspace.
@@ -463,9 +479,11 @@ func (r *DockerSocketRunner) copyFilesToContainer(ctx context.Context, container
 // Parent directories get explicit tar.TypeDir entries (written once, before the
 // files under them) so the materialized layout is deterministic regardless of
 // the daemon's Untar parent-creation behavior. Pure (no Docker) so it is
-// unit-testable on any platform.
-func buildFilesTar(files []wire.FileInput) (*bytes.Buffer, error) {
+// unit-testable on any platform. Alongside the tar it returns the sha256 of each
+// materialized file, keyed by its sanitized relative path.
+func buildFilesTar(files []wire.FileInput) (*bytes.Buffer, inputDigests, error) {
 	var buf bytes.Buffer
+	digests := make(inputDigests, len(files))
 	tw := tar.NewWriter(&buf)
 
 	seenDirs := map[string]bool{}
@@ -491,6 +509,8 @@ func buildFilesTar(files []wire.FileInput) (*bytes.Buffer, error) {
 				Name:     cur + "/",
 				Mode:     0755,
 				Typeflag: tar.TypeDir,
+				Uid:      sandboxUID,
+				Gid:      sandboxGID,
 			}); err != nil {
 				return err
 			}
@@ -503,31 +523,35 @@ func buildFilesTar(files []wire.FileInput) (*bytes.Buffer, error) {
 		// threat model is host-escape-only and the worker never trusts the path.
 		rel, err := SanitizeWorkspacePath(f.Name)
 		if err != nil {
-			return nil, fmt.Errorf("docker: copy files: %w", err)
+			return nil, nil, fmt.Errorf("docker: copy files: %w", err)
 		}
 		content, err := decodeFileContent(f)
 		if err != nil {
-			return nil, fmt.Errorf("docker: copy files: %w", err)
+			return nil, nil, fmt.Errorf("docker: copy files: %w", err)
 		}
 		if err := emitDirs(rel); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		hdr := &tar.Header{
 			Name: rel, // full sanitized relative path, subdirs preserved
 			Mode: 0644,
 			Size: int64(len(content)),
+			// Owned by the sandbox user so the program can rewrite its inputs.
+			Uid: sandboxUID,
+			Gid: sandboxGID,
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if _, err := tw.Write(content); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		digests.record(rel, content)
 	}
 	if err := tw.Close(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &buf, nil
+	return &buf, digests, nil
 }
 
 // ── dockerSandbox ─────────────────────────────────────────────────────────────
@@ -555,6 +579,9 @@ type dockerSandbox struct {
 	spec        wire.JobSpec
 	startTime   time.Time
 	cpuReader   CPUUsageFunc
+	// inputs holds the sha256 of each file materialized into /workspace, so
+	// ReadArtifacts excludes only inputs the program left unchanged.
+	inputs inputDigests
 
 	cleanupOnce sync.Once
 }
@@ -711,35 +738,39 @@ type CapturedArtifact struct {
 	Data []byte
 }
 
-// ReadArtifacts reads new regular files from the sandbox /workspace directory
-// via CopyFromContainer (the mirror of copyFilesToContainer's CopyToContainer +
-// tar write). It MUST be called BEFORE Cleanup()/Kill(), which force-remove the
-// /workspace anonymous volume (RemoveVolumes=true) — reading after races a gone
-// volume (D-07).
+// ReadArtifacts reads new or modified regular files from the sandbox
+// /workspace directory via CopyFromContainer (the mirror of
+// copyFilesToContainer's CopyToContainer + tar write). It MUST be called BEFORE
+// Cleanup()/Kill(), which force-remove the /workspace anonymous volume
+// (RemoveVolumes=true) — reading after races a gone volume (D-07).
 //
-// The exclude map keys are the full sanitized relative paths (under the
-// workspace root, e.g. "main.py" or "data/in.csv") that must NOT be returned as
-// artifacts: the worker passes the input file-name set + ".compile_ready" + the
-// compile-output binary path (D-05/R4). ReadArtifacts ALSO defensively excludes
-// the compile marker basename (filepath.Base(compileRunMarker) ==
-// ".compile_ready") even when the caller omits it, so the bridge marker is
-// never surfaced as an artifact.
+// The exclude map keys are full sanitized relative paths (or basenames) that
+// must NEVER be returned: the worker passes ".compile_ready" + the
+// compile-output binary path (D-05/R4). The compile marker is also excluded
+// defensively even when the caller omits it.
 //
-// Nested files ARE captured now that inputs may live in subdirectories: an
-// artifact's Name is its relative path under the workspace (e.g.
-// "out/plot.png"), and exclusion is compared on that same relative-path form.
+// Job inputs are NOT in exclude: the sandbox recorded each input's sha256 when
+// it materialized the files, and an input is skipped only when its bytes are
+// unchanged. An input the program rewrote (e.g. salida.csv from a previous run)
+// is returned with its new content.
+//
+// Nested files ARE captured: an artifact's Name is its relative path under the
+// workspace (e.g. "out/plot.png"), and exclusion compares on that same form.
 func (s *dockerSandbox) ReadArtifacts(ctx context.Context, exclude map[string]bool) ([]CapturedArtifact, error) {
 	rc, _, err := s.cli.CopyFromContainer(ctx, s.containerID, sandboxWorkDir)
 	if err != nil {
 		return nil, fmt.Errorf("docker: CopyFromContainer %s: %w", sandboxWorkDir, err)
 	}
 	defer rc.Close() //nolint:errcheck
+	return artifactsFromWorkspaceTar(rc, exclude, s.inputs)
+}
 
-	// Defensive exclusion of the compile marker basename, regardless of caller.
-	markerBase := filepath.Base(compileRunMarker) // ".compile_ready"
-
+// artifactsFromWorkspaceTar walks the tar stream CopyFromContainer returns for
+// /workspace and keeps every regular file that skipArtifact does not drop. Pure
+// (no Docker) so the capture filter is unit-testable on any platform.
+func artifactsFromWorkspaceTar(r io.Reader, exclude map[string]bool, inputs inputDigests) ([]CapturedArtifact, error) {
 	var artifacts []CapturedArtifact
-	tr := tar.NewReader(rc)
+	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -759,17 +790,17 @@ func (s *dockerSandbox) ReadArtifacts(ctx context.Context, exclude map[string]bo
 		if rel == "" || rel == "." {
 			continue
 		}
-		base := path.Base(rel)
-		if base == markerBase {
-			continue
-		}
-		if exclude != nil && (exclude[rel] || exclude[base]) {
+		// Cheap name-only rejection first, so excluded files are never read.
+		if skipArtifact(rel, nil, exclude, nil) {
 			continue
 		}
 
 		data, readErr := io.ReadAll(tr)
 		if readErr != nil {
 			return artifacts, fmt.Errorf("docker: ReadArtifacts read %q: %w", rel, readErr)
+		}
+		if inputs.unchanged(rel, data) {
+			continue
 		}
 
 		mimeType := mime.TypeByExtension(path.Ext(rel))

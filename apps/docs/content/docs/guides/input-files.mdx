@@ -125,9 +125,13 @@ paths and `..` traversal are refused.
 ## Captured artifacts vs. input files
 
 When `collectOutput:true`, the worker captures files the program **wrote** to the
-workspace as pullable [artifacts](/docs/guides/artifacts). Input files are excluded from
-capture by their full relative path, so an input at `data/input.csv` is never echoed
-back as an artifact — only genuinely new outputs (e.g. `out/plot.png`) are.
+workspace as pullable [artifacts](/docs/guides/artifacts). An input file is excluded
+from capture while its content is unchanged (compared by sha256 against what was
+materialized), so an untouched `data/input.csv` is never echoed back. If the program
+**rewrites** an input (e.g. overwrites `salida.csv` it received from an earlier run),
+the new content is returned as an artifact. New outputs (e.g. `out/plot.png`) are
+always returned. Inputs are owned by the sandbox user, so the program can overwrite or
+delete them.
 
 ## Next
 

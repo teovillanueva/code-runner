@@ -46,7 +46,7 @@ func TestBuildFilesTar_Base64AndSubdirs(t *testing.T) {
 		{Name: "blob.bin", Content: wire.Ptr("AAEC/w=="), Encoding: wire.FileInputEncodingBase64},
 		{Name: "nested/deep/x.bin", Content: wire.Ptr("aGk="), Encoding: wire.FileInputEncodingBase64},
 	}
-	buf, err := buildFilesTar(in)
+	buf, _, err := buildFilesTar(in)
 	if err != nil {
 		t.Fatalf("buildFilesTar: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestBuildFilesTar_Base64AndSubdirs(t *testing.T) {
 
 func TestBuildFilesTar_RejectsTraversal(t *testing.T) {
 	for _, name := range []string{"../escape", "/etc/passwd", "a/../../escape"} {
-		_, err := buildFilesTar([]wire.FileInput{{Name: name, Content: wire.Ptr("x")}})
+		_, _, err := buildFilesTar([]wire.FileInput{{Name: name, Content: wire.Ptr("x")}})
 		if err == nil {
 			t.Fatalf("expected error for %q, got nil", name)
 		}
@@ -87,7 +87,7 @@ func TestBuildFilesTar_RejectsTraversal(t *testing.T) {
 }
 
 func TestBuildFilesTar_RejectsBadBase64(t *testing.T) {
-	_, err := buildFilesTar([]wire.FileInput{
+	_, _, err := buildFilesTar([]wire.FileInput{
 		{Name: "blob.bin", Content: wire.Ptr("not!!base64"), Encoding: wire.FileInputEncodingBase64},
 	})
 	if err == nil {
@@ -99,7 +99,7 @@ func TestBuildFilesTar_RejectsBadBase64(t *testing.T) {
 // exactly a single regular-file entry with verbatim bytes and no dir entries —
 // identical to the pre-Phase-15 behavior.
 func TestBuildFilesTar_BackwardCompat(t *testing.T) {
-	buf, err := buildFilesTar([]wire.FileInput{{Name: "main.py", Content: wire.Ptr("print(1)")}})
+	buf, _, err := buildFilesTar([]wire.FileInput{{Name: "main.py", Content: wire.Ptr("print(1)")}})
 	if err != nil {
 		t.Fatalf("buildFilesTar: %v", err)
 	}

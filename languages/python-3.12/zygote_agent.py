@@ -40,6 +40,7 @@ pool container with an explicit command:
 import base64
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import re
@@ -562,13 +563,14 @@ CHILD_WORKDIR = "/tmp/work"  # inside the child's OWN private /tmp tmpfs
 def _materialize_files(files, entrypoint):
     """Write the job's files into the child's private /tmp/work (which lives in the
     child's own tmpfs — invisible to sibling children). Returns (cwd, input_rel)
-    where input_rel is the set of forward-slash relative paths of the materialized
-    inputs (used to exclude them from artifact capture, matching the worker's
-    exclude set). The files arrive copy-on-write through fork(); nothing is shared
+    where input_rel maps the forward-slash relative path of each materialized
+    input to the sha256 of the bytes written. Artifact capture skips an input only
+    when its content is unchanged, so an input the program rewrote (e.g. a
+    salida.csv from an earlier run) is returned, matching the worker's rule. The files arrive copy-on-write through fork(); nothing is shared
     on a common filesystem, so cross-child file isolation is total."""
     os.makedirs(CHILD_WORKDIR, exist_ok=True)
     root = os.path.normpath(CHILD_WORKDIR)
-    input_rel = set()
+    input_rel = {}
     for f in files or []:
         name = f.get("name")
         if not name:
@@ -580,7 +582,7 @@ def _materialize_files(files, entrypoint):
         # Record the input's path relative to the workspace root, forward-slashed
         # to match the worker's SanitizeWorkspacePath exclude keys (e.g. "main.py"
         # or "data/in.csv"), so an input file is never returned as an artifact.
-        input_rel.add(os.path.relpath(dest, root).replace(os.sep, "/"))
+        rel = os.path.relpath(dest, root).replace(os.sep, "/")
         content = f.get("content", "")
         encoding = f.get("encoding") or "utf8"
         if encoding == "base64":
@@ -596,6 +598,10 @@ def _materialize_files(files, entrypoint):
         else:
             with open(dest, "wb") as fh:
                 fh.write(content)
+        # Hash what actually landed on disk (text mode may encode differently
+        # from the raw string), so the "unchanged" check compares like for like.
+        with open(dest, "rb") as fh:
+            input_rel[rel] = hashlib.sha256(fh.read()).digest()
     return CHILD_WORKDIR, input_rel
 
 
@@ -654,8 +660,9 @@ def _capture_artifacts(workdir, input_rel, art_fd):
 
         [4-byte BE nameLen][name UTF-8][4-byte BE dataLen][data]
 
-    Input files (and the entrypoint) are excluded by relative path; the worker
-    re-applies the authoritative exclude set. Symlinks and non-regular files are
+    Input files (and the entrypoint) are excluded only while their content is
+    unchanged (sha256 vs. what was materialized); a rewritten input is streamed
+    back like any new file. The worker re-applies the same rule. Symlinks and non-regular files are
     skipped (parity with the Docker tar TypeReg filter). Best-effort throughout:
     any error is swallowed so artifact capture never alters the job's exit status."""
     try:
@@ -666,10 +673,11 @@ def _capture_artifacts(workdir, input_rel, art_fd):
                     if os.path.islink(full) or not os.path.isfile(full):
                         continue
                     rel = os.path.relpath(full, workdir).replace(os.sep, "/")
-                    if rel in input_rel:
-                        continue
                     with open(full, "rb") as fh:
                         data = fh.read()
+                    want = input_rel.get(rel)
+                    if want is not None and hashlib.sha256(data).digest() == want:
+                        continue
                     name_b = rel.encode()
                     hdr = struct.pack(">I", len(name_b)) + name_b + struct.pack(">I", len(data))
                     _writeall(art_fd, hdr)
@@ -695,7 +703,7 @@ def _run_user_code(files, entrypoint, child_in, child_out, child_err, child_art,
     as real files; the relay carries no secrets (design RULE #1)."""
     exit_code = 0
     workdir = CHILD_WORKDIR
-    input_rel = set()
+    input_rel = {}
     try:
         # dup the child-side socketpair ends onto 0/1/2 BEFORE scrubbing.
         os.dup2(child_in, 0)
